@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -20,14 +22,14 @@ END_MARKER = "<!-- BENCHMARK_DASHBOARD:END -->"
 DEFAULT_README_PATH = Path(__file__).resolve().parents[3] / "README.md"
 
 QUERY = """
-SELECT r.model, (r.created_at AT TIME ZONE 'UTC')::date AS run_date,
-       SUM(d.tp) AS tp, SUM(d.fp) AS fp, SUM(d.fn) AS fn
+SELECT r.run_id, r.model, r.created_at, d.tp, d.fp, d.fn
 FROM service.run_documents d
 JOIN service.runs r ON r.run_id = d.run_id
 WHERE d.iou_threshold = %(iou_threshold)s
-GROUP BY r.model, run_date
-ORDER BY r.model, run_date DESC
 """
+
+# (run_id, model, created_at, tp, fp, fn): one scored document of one run.
+DocumentRow = tuple[str, str, datetime, int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +45,25 @@ def _rates(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     return precision, recall, f1
 
 
-def fetch_weekly_scores(database_url: str, *, iou_threshold: Decimal) -> dict[str, list[WeekScore]]:
+def scores_by_model(rows: Iterable[DocumentRow]) -> dict[str, list[WeekScore]]:
+    """One score per run, pooled over its documents, newest run first for each model."""
+    # Keyed by run, not by date: a re-dispatched workflow is a second run on the same day, and
+    # pooling the two would publish an F1 that neither run produced.
+    runs: dict[str, tuple[str, datetime, Counter[str]]] = {}
+    for run_id, model, created_at, tp, fp, fn in rows:
+        runs.setdefault(run_id, (model, created_at, Counter()))[2].update(tp=tp, fp=fp, fn=fn)
+
     by_model: dict[str, list[WeekScore]] = {}
+    for model, created_at, counts in sorted(runs.values(), key=lambda run: run[1], reverse=True):
+        _, _, f1 = _rates(counts["tp"], counts["fp"], counts["fn"])
+        by_model.setdefault(model, []).append(WeekScore(created_at.astimezone(UTC).date(), f1))
+    return by_model
+
+
+def fetch_weekly_scores(database_url: str, *, iou_threshold: Decimal) -> dict[str, list[WeekScore]]:
     with psycopg.connect(database_url) as conn, conn.cursor() as cur:
         cur.execute(QUERY, {"iou_threshold": iou_threshold})
-        for model, run_date, tp, fp, fn in cur.fetchall():
-            _, _, f1 = _rates(tp, fp, fn)
-            by_model.setdefault(model, []).append(WeekScore(run_date, f1))
-    return by_model
+        return scores_by_model(cur.fetchall())
 
 
 def render_table(models: list[str], by_model: dict[str, list[WeekScore]]) -> str:
